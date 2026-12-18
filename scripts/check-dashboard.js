@@ -127,6 +127,38 @@ function fakeLibrary({ games, version, options }) {
     },
     onProgress: () => {},
     up: () => calls.push(['up']),
+    // Online play: hosting gets a code at once; joining finds no such game here.
+    online: (() => {
+      let state = { phase: 'idle' };
+      let onState = () => {};
+      fake.setOnline = (next) => {
+        state = next;
+        onState(state);
+      };
+      return {
+        get: async () => ({ ...state, games: view().games.filter((g) => g.core === 'n64').map((g) => ({ id: g.id, title: g.title })) }),
+        host: async (id) => {
+          calls.push(['online.host', id]);
+          state = { phase: 'waiting', role: 'host', code: 'K7QX2M', game: { id, title: view().games.find((g) => g.id === id).title } };
+          return state;
+        },
+        join: async (code) => {
+          calls.push(['online.join', code]);
+          state = { phase: 'error', role: 'guest', code, message: 'To join, you need the very same game file as your friend: "Test Football". Add it with Load ROM, then join again.' };
+          return state;
+        },
+        cancel: async () => {
+          calls.push(['online.cancel']);
+          state = { phase: 'idle' };
+          return state;
+        },
+        copy: async () => {
+          calls.push(['online.copy']);
+          return state;
+        },
+        onState: (fn) => (onState = fn),
+      };
+    })(),
     update: {
       get: async () => update,
       check: async () => {
@@ -298,7 +330,10 @@ function check(what, ok, detail) {
       check(`${name}: something on it has the focus`, Boolean(seen.focus) && seen.focus !== '', seen.focus);
       await w.page.waitForTimeout(250);
       await w.shot({ games: '02-games', rom: '05-load-rom', friends: '07-friends', settings: '08-settings' }[name]);
-      if (name === 'friends') check('friends: it says plainly that there is no online play yet', /not available yet/.test(await w.page.textContent('[data-view=friends]')));
+      if (name === 'friends') {
+        const rows = await w.page.$$eval('#online-games .dn-row', (b) => b.map((x) => x.textContent));
+        check('friends: a Host row for each N64 game, and nothing else', rows.join() === 'Host Neon Outrun,Host My Own Game', rows);
+      }
       const t1 = Date.now();
       await w.page.keyboard.press(name === 'rom' ? 'b' : 'Escape');
       check(`${name}: B sets off for home`, (await w.page.evaluate(() => document.getElementById('dash').dataset.transitioning)) === 'back');
@@ -317,6 +352,42 @@ function check(what, ok, detail) {
     await w.page.click('.dn-item[data-page=friends]');
     await w.at('friends');
     await w.page.click('[data-view=friends] .dn-back');
+    await w.at('home');
+    await w.context.close();
+  });
+
+  await scene('Friends: host a game, cancel, join with a code', async () => {
+    const w = await open();
+    await w.goTo('friends');
+    // the first Host row has the keys; A hosts
+    check('the first Host row has the focus', await w.page.evaluate(() => document.activeElement.textContent === 'Host Neon Outrun'));
+    await w.page.keyboard.press('Enter');
+    await w.page.waitForSelector('#online-show-code:not([hidden])');
+    const shown = await w.page.evaluate(() => ({ code: document.getElementById('online-show-code').textContent, phase: document.getElementById('online-phase').textContent, text: document.getElementById('online-text').textContent, start: document.getElementById('online-start').hidden }));
+    check('hosting shows the room code and what to do with it', shown.code === 'K7QX2M' && /Waiting/.test(shown.phase) && /Send this code/.test(shown.text) && shown.start, shown);
+    check('the app was asked to host that game', JSON.stringify(await w.calls('online.host')) === JSON.stringify([['online.host', 'neon']]));
+    await w.shot('07b-friends-hosting');
+    await w.page.click('#online-copy');
+    check('Copy the code reaches the app', (await w.calls('online.copy')).length === 1);
+    await w.page.click('#online-cancel');
+    await w.page.waitForSelector('#online-start:not([hidden])');
+    check('Cancel reaches the app and brings the choices back', (await w.calls('online.cancel')).length === 1);
+    // a code, typed: lower case and dashes are cleaned up; the answer is shown
+    await w.page.focus('#online-code');
+    await w.page.keyboard.type('k7q-x2m');
+    check('the code field keeps 6 capital letters and digits', (await w.page.inputValue('#online-code')) === 'K7QX2M');
+    await w.page.keyboard.press('Enter');
+    await w.page.waitForFunction(() => /very same game file/.test(document.getElementById('online-text').textContent));
+    check('the app was asked to join with that code', JSON.stringify(await w.calls('online.join')) === JSON.stringify([['online.join', 'K7QX2M']]));
+    await w.shot('07c-friends-join-refused');
+    await w.page.click('#online-cancel'); // "OK"
+    await w.page.waitForSelector('#online-start:not([hidden])');
+    // Escape in the code field goes back home (letters are typed there, B included)
+    await w.page.fill('#online-code', '');
+    await w.page.focus('#online-code');
+    await w.page.keyboard.type('b');
+    check('B in the code field is a letter', (await w.page.inputValue('#online-code')) === 'B');
+    await w.page.keyboard.press('Escape');
     await w.at('home');
     await w.context.close();
   });

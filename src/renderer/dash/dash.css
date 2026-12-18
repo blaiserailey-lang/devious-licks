@@ -209,6 +209,16 @@ body { -webkit-user-select: none; user-select: none; }
 .dn-row-range input { flex: 1; min-width: 0; margin: 0; accent-color: var(--acid); outline: none !important; }
 .dn-row-range:focus-within input { accent-color: #0b3300; }
 
+/* Friends: online play */
+.dn-sub { font: 700 14px var(--display); letter-spacing: 2.5px; text-transform: uppercase; color: #cfe9a6; margin: clamp(10px, 3cqh, 22px) 0 0; }
+.dn-row-code input { flex: 1; min-width: 0; background: none; border: 0; outline: none; color: inherit; font: italic 700 18px var(--display); letter-spacing: 6px; text-transform: uppercase; }
+.dn-row-code input::placeholder { color: #8fb070; letter-spacing: 3px; }
+.dn-row-code:focus-within input::placeholder { color: #2b4a00; }
+#online-games .dn-row { flex: none; }
+.dn-row-short { flex: none; width: 120px; justify-content: center; }
+.dn-online-phase { font: italic 700 18px var(--display) !important; letter-spacing: 2px; color: #dfff66 !important; text-transform: uppercase; }
+.dn-online-code { font: italic 700 64px var(--display) !important; letter-spacing: 14px; color: #f6ff4d !important; margin: 0 0 6px !important; text-shadow: 0 0 18px #d7ff1980; }
+
 /* ---------- Games ---------- */
 .dn-library { background: var(--ink); container-type: size; }
 .dc-stage { position: relative; height: 100%; overflow: hidden; background: var(--ink); }

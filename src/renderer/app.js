@@ -352,6 +352,8 @@ async function startDashboard() {
   let drawn = false;
   try {
     await startDashboard();
+    // (loaded on its own: a fault there must not take the library down with it)
+    import('./online.js').then((m) => m.startOnline()).catch((err) => console.error('[online]', err));
     state = await window.library.get();
     render();
     drawn = true;

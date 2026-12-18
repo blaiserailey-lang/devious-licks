@@ -1,7 +1,7 @@
 {
   "name": "devious-licks",
   "productName": "Devious Licks",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "The Devious Licks game library: every Devious Licks game, kept up to date, with a built-in emulator.",
   "main": "src/boot.js",
   "private": true,
@@ -16,7 +16,7 @@
     },
     "update": {
       "needsApp": "0.3.2",
-      "notes": "A new app icon: the purple and gold DL. It shows in the Dock while the app runs; to see it in Finder and Launchpad too, install once more from the newest DMG."
+      "notes": "Online play: host an N64 game from Friends, send your friend the room code, and play each other from two Macs. You both need this version and the very same game file."
     }
   },
   "scripts": {
@@ -71,6 +71,8 @@
     "@emulatorjs/core-mupen64plus_next": "4.2.3",
     "@emulatorjs/core-snes9x": "4.2.3",
     "@emulatorjs/emulatorjs": "4.2.3",
+    "@netlify/blobs": "^11.1.14",
+    "@netlify/functions": "^7.1.0",
     "electron": "45.2.3",
     "electron-builder": "26.18.0"
   }

@@ -19,7 +19,7 @@ mkdir -p "$DIST" "$WORK/test"
 UNIVERSAL="-arch arm64 -arch x86_64 -mmacosx-version-min=11.0"
 
 # The player. SDL2 is linked in, so it needs the system frameworks SDL2 uses.
-clang -O2 -Wall $UNIVERSAL -I"$WORK/sdl/include/SDL2" -D_THREAD_SAFE dl-player.c -o "$DIST/dl-player" \
+clang -O2 -Wall $UNIVERSAL -I"$WORK/sdl/include/SDL2" -D_THREAD_SAFE dl-player.c netplay.c -o "$DIST/dl-player" \
   "$WORK/sdl/lib/libSDL2.a" -liconv -lm -lobjc \
   -Wl,-sectcreate,__TEXT,__info_plist,Info.plist \
   -framework Cocoa -framework IOKit -framework CoreAudio -framework AudioToolbox -framework CoreVideo \

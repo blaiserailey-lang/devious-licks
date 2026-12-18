@@ -10,6 +10,9 @@
 #      whose pitch has to come out of the core right.
 #      If a picture is wrong, that run is repeated with the player's OpenGL
 #      recorder on, to show where the picture got lost.
+#   5. online play: two players on this Mac keep the same game, through a bad
+#      line, after a drift, and between the Apple Silicon and Intel halves
+#      (with the stand-in core and with the real N64 core).
 # The cartridges come from test/make-n64-test-rom.js; no game is involved.
 #
 #   player/selftest.sh                 test player/dist (what build-mac.sh made)
@@ -160,6 +163,37 @@ if [ -n "${diagnose:-}" ]; then
   LOG_LINES=600 LIMIT=$N64_LIMIT run "The failed $diagnose_cart run again with the OpenGL recorder on ($diagnose)" "$diagnose" --core "$N64" \
     --rom "$diagnose_rom" --option mupen64plus-CountPerOp=1 --frames $N64_FRAMES $diagnose_want $diagnose_notes --gl-trace 2 --gl-probe
   echo "   (recorded run: exit code $?)"
+fi
+
+# netplay <label> <limit> <netplay-test.js arguments...>: two players on this
+# Mac playing each other online (test/netplay-test.js); they must end alike.
+netplay() {
+  local label="$1" lim="$2"
+  shift 2
+  echo "== $label"
+  guard "$lim" node "$ROOT/test/netplay-test.js" --player "$PLAYER" "$@" >"$TMP/net.log" 2>&1
+  local code=$?
+  grep -E '^\[test\]' "$TMP/net.log" | cut -c1-240 | sed 's/^/   /'
+  if [ "$code" != 0 ]; then
+    tail -90 "$TMP/net.log" | grep -v '^\[test\]' | cut -c1-240 | sed 's/^/   /'
+  fi
+  check "$code"
+}
+
+netplay "5. Online play, stand-in core, through a bad line (60 ms, 3% lost)" 120 --core "$TESTCORE" --frames 300 \
+  --latency 60 --jitter 15 --loss 0.03
+netplay "5. Online play, stand-in core: the guest drifts and takes over the host's state" 120 --core "$TESTCORE" --frames 300 \
+  --drift 130 --check-every 60
+if can_run arm64 && can_run x86_64; then
+  netplay "5. Online play, stand-in core: Apple Silicon hosts, Intel joins" 120 --core "$TESTCORE" --frames 300 \
+    --host-arch arm64 --guest-arch x86_64
+  # The real N64 core, one half against the other: the same game has to come
+  # out of both, and a game state has to cross from one half to the other.
+  netplay "5. Online play, N64 core, 3D cartridge: Apple Silicon hosts, Intel joins, with a drift" "$N64_LIMIT" --core "$N64" \
+    --rom "$TMP/dl-test-cart-3d.z64" --option mupen64plus-CountPerOp=1 --frames $N64_FRAMES --check-every 10 --drift 15 \
+    --host-arch arm64 --guest-arch x86_64 --timeout $((N64_LIMIT - 20))
+else
+  echo "== 5. Online play between Apple Silicon and Intel: this Mac can't run both, skipped"
 fi
 
 if [ "$failures" != 0 ]; then
