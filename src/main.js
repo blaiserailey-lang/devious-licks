@@ -10,6 +10,7 @@ const n64 = require('./n64');
 const packs = require('./packs');
 const { Updater } = require('./updater');
 const { makeFetch } = require('./transport');
+const { Online } = require('./online');
 const pkg = require('../package.json');
 
 // This code runs either from the installed app or from an update pack in the
@@ -262,8 +263,12 @@ function tail(file, lines) {
   }
 }
 
-function openNative(game, romPath, native, options, diagnose) {
+// `online`: { role: 'host'|'guest', session, event(ev), exit(code) } starts the
+// player for online play (see online.js): it then reports on a pipe of its
+// own (fd 3) and takes the friend's addresses on stdin. Returns the process.
+function openNative(game, romPath, native, options, diagnose, online = null) {
   const running = nativePlayers.get(game.id);
+  if (running && online) throw new Error(`${game.title} is already open. Close its window first.`);
   if (running) {
     if (diagnose && !running.diagnose && !running.restarting) {
       // Shift-click on a game that is open without the recorder: the recorder
@@ -302,6 +307,7 @@ function openNative(game, romPath, native, options, diagnose) {
   // Shift-click: the player also writes the emulator's graphics calls into
   // the log (the first frames, every error, and one more frame per F8 press).
   if (diagnose) args.push('--gl-trace', '3', '--gl-probe');
+  if (online) args.push(`--net-${online.role}`, '--net-session', online.session);
 
   // Everything the player and the emulator core print goes to a log file, so
   // there is something to look at when a game misbehaves.
@@ -309,7 +315,7 @@ function openNative(game, romPath, native, options, diagnose) {
   try {
     fs.mkdirSync(path.dirname(logFile), { recursive: true });
     log = fs.openSync(logFile, 'w');
-    fs.writeSync(log, `Devious Licks ${pkg.version}${boot.pack ? ` (update on installed app ${boot.bundledVersion})` : ''} on macOS ${process.getSystemVersion()} (${process.arch})\n${game.title} [${game.core}] ${JSON.stringify(options)}${diagnose ? ' with the graphics recorder on' : ''}\n\n`);
+    fs.writeSync(log, `Devious Licks ${pkg.version}${boot.pack ? ` (update on installed app ${boot.bundledVersion})` : ''} on macOS ${process.getSystemVersion()} (${process.arch})\n${game.title} [${game.core}] ${JSON.stringify(options)}${diagnose ? ' with the graphics recorder on' : ''}${online ? ` online as ${online.role}` : ''}\n\n`);
   } catch {
     log = 'ignore';
   }
@@ -355,9 +361,10 @@ function openNative(game, romPath, native, options, diagnose) {
   };
 
   try {
-    child = spawn(native.bin, args, { stdio: ['ignore', log, log] });
+    child = spawn(native.bin, args, { stdio: online ? ['pipe', log, log, 'pipe'] : ['ignore', log, log] });
   } catch (err) {
     failed(err && (err.code === 'EPERM' || err.code === 'EACCES') ? blocked : `The player couldn't start: ${(err && err.message) || err}`);
+    if (online) throw new Error("The player couldn't start.");
     return;
   } finally {
     if (typeof log === 'number') fs.closeSync(log);
@@ -367,8 +374,29 @@ function openNative(game, romPath, native, options, diagnose) {
   const gone = () => {
     if (nativePlayers.get(game.id) === child) nativePlayers.delete(game.id);
   };
+  if (online) {
+    let buf = '';
+    child.stdin.on('error', () => {}); // (the player may be gone before a line reaches it)
+    child.stdio[3].on('data', (d) => {
+      buf += d;
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        let ev = null;
+        try {
+          ev = JSON.parse(line);
+        } catch {
+          // not one of ours
+        }
+        if (ev) online.event(ev);
+      }
+    });
+    child.on('exit', (code) => online.exit(code));
+  }
   child.on('exit', (code, signal) => {
     gone();
+    if (code === 5 && online) return; // online play stopped: the Friends screen says why
     if (code === 4) failed("This Mac couldn't open a game window with OpenGL.");
     else if (code) {
       const coreRefused = /Could not load the emulator core/.test(tail(logFile, 50));
@@ -379,7 +407,47 @@ function openNative(game, romPath, native, options, diagnose) {
   });
   child.on('error', (err) => {
     gone();
+    if (online) online.exit(1);
     failed(err.code === 'EPERM' || err.code === 'EACCES' ? blocked : `The player couldn't start: ${err.message}`);
+  });
+  return child;
+}
+
+// ---------- online play (see online.js) ----------
+let online;
+
+// Every N64 game on this Mac that the built-in player can run, for hosting or joining.
+function onlineGames() {
+  const all = [...local.games.map((g) => ({ ...g, local: true })), ...library.state.games];
+  return all.filter((g) => N64_CORES.has(g.core) && typeof g.sha256 === 'string' && /^[0-9a-f]{64}$/.test(g.sha256) && nativeCoreFor(g) && fs.existsSync(g.local ? local.romPath(g) : library.romPath(g)));
+}
+
+function readHead(file) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(64);
+    fs.readSync(fd, buf, 0, 64, 0);
+    return buf;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+function makeOnline() {
+  return new Online({
+    version: pkg.version,
+    fetch: (url, init) => net.fetch(url, init),
+    send: (state) => libraryWindow && !libraryWindow.isDestroyed() && libraryWindow.webContents.send('online:state', state),
+    games: onlineGames,
+    launch: (game, role, session, handlers) => {
+      const romPath = game.local ? local.romPath(game) : library.romPath(game);
+      // The same settings a click on the game gives it (both sides must match).
+      const options = { ...n64.optionsFor(n64.parseHeader(readHead(romPath))), ...n64.cleanOptions(game.options) };
+      return openNative(game, romPath, nativeCoreFor(game), options, false, { role, session, event: handlers.event, exit: handlers.exit });
+    },
   });
 }
 
@@ -650,6 +718,16 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('library:refresh', () => refresh());
   ipcMain.handle('game:play', (_e, id, opts) => openGame(id, { reset: Boolean(opts && opts.reset), diagnose: Boolean(opts && opts.diagnose) }));
+  online = makeOnline();
+  const onlineAnswer = (work) => Promise.resolve().then(work).then(() => online.view(), (err) => ({ ...online.view(), refused: String((err && err.message) || err) }));
+  ipcMain.handle('online:get', () => ({ ...online.view(), games: onlineGames().map((g) => ({ id: g.id, title: g.title })) }));
+  ipcMain.handle('online:host', (_e, id) => onlineAnswer(() => online.host(String(id))));
+  ipcMain.handle('online:join', (_e, code) => onlineAnswer(() => online.join(String(code))));
+  ipcMain.handle('online:cancel', () => online.cancel());
+  ipcMain.handle('online:copy', () => {
+    if (online.state.code) clipboard.writeText(online.state.code);
+    return online.view();
+  });
 
   ready = true;
   createLibraryWindow();

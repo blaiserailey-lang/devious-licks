@@ -43,12 +43,34 @@
         <button class="dn-back dn-prompt" type="button" data-native aria-label="B, back"><span>B</span> BACK</button>
       </section>
 
-      <!-- Friends -->
+      <!-- Friends: online play -->
       <section class="dn-panel" data-view="friends" aria-labelledby="friends-title" hidden>
         <div class="dn-panel-body">
           <h1 class="dn-panel-title" id="friends-title">FRIENDS</h1>
-          <p>Playing with friends online is not available yet.</p>
-          <p class="dn-fine">When it is, this is where you will find them.</p>
+          <div id="online-start">
+            <p>Play an N64 game against a friend over the internet, one player on each Mac. You both need Devious Licks and the very same game file; nothing is uploaded.</p>
+            <h2 class="dn-sub">Host a game</h2>
+            <div class="dn-rows" id="online-games"></div>
+            <p class="dn-fine" id="online-none" hidden>Add an N64 game with Load ROM first, then host it here.</p>
+            <h2 class="dn-sub">Join a friend</h2>
+            <div class="dn-rows">
+              <div class="dn-setting">
+                <span class="dn-row dn-row-range dn-row-code"><input id="online-code" type="text" maxlength="7" placeholder="ROOM CODE" aria-label="Room code" autocomplete="off" spellcheck="false" data-nav></span>
+                <button id="online-join" class="dn-row dn-row-short" type="button" data-nav title="Join your friend's game"><span>Join</span></button>
+              </div>
+            </div>
+          </div>
+          <div id="online-session" hidden>
+            <p class="dn-online-phase" id="online-phase" role="status" aria-live="polite"></p>
+            <p class="dn-online-code" id="online-show-code" hidden></p>
+            <p id="online-text"></p>
+            <div class="dn-rows">
+              <button id="online-copy" class="dn-row dn-row-big" type="button" data-nav hidden><span>Copy the code</span></button>
+              <button id="online-cancel" class="dn-row dn-row-big" type="button" data-nav><span>Cancel</span></button>
+            </div>
+          </div>
+          <p id="online-result" class="dn-result" role="status" aria-live="polite"></p>
+          <p class="dn-fine">Player 1 is whoever hosts. Keys and controllers work as usual; saving, loading and resetting are off while you play online.</p>
         </div>
         <button class="dn-back dn-prompt" type="button" data-native aria-label="B, back"><span>B</span> BACK</button>
       </section>
