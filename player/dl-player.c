@@ -18,10 +18,17 @@
  *             [--peek <hex address>[:<words>]]...  print the console's memory
  *             [--gl-trace <frames>]         record the core's OpenGL calls
  *             [--gl-probe]                  ...and what each framebuffer then shows
+ *   Online play (see netplay.h; the library app drives it over stdin and fd 3):
+ *             --net-host | --net-guest  --net-session <16 hex digits>
+ *             [--net-delay <frames>] [--net-local-test] [--net-no-stun]
+ *             Tests: [--net-test-input <seed>] made-up presses instead of the keyboard
+ *                    [--net-test-drift <frame>] spoil the console's memory after that frame (resync test)
+ *                    [--net-check-every <frames>] compare the two games this often (default 120)
  *   dl-player --check --core <core.dylib>   load the core, print what it is, exit
  *
  * Exit codes: 0 fine, 1 error, 2 bad usage, 3 self-test mismatch,
- * 4 this machine can't open a window with OpenGL 3.3.
+ * 4 this machine can't open a window with OpenGL 3.3, 5 online play failed
+ * (the reason went to the app on fd 3).
  *
  * Keys: arrows = analog stick, X = A, C = B, Z = Z trigger, Q/E = L/R,
  * Enter = Start, I/J/K/L = C buttons, W/A/S/D = D-pad,
@@ -53,6 +60,7 @@
 #endif
 
 #include "libretro.h"
+#include "netplay.h"
 
 #ifndef APIENTRY
 #define APIENTRY
@@ -210,6 +218,15 @@ static double audio_rate = 44100; /* what the core says its sound is sampled at 
 /* What the sound looked like (left channel): its loudest sample and the times
  * it swung from one side of silence to the other. */
 static struct { long peak; unsigned long swings, first, last; int side; } tone;
+
+/* online play (see netplay.h) */
+static bool net;                 /* playing online: the presses come from netplay.c */
+static np_config net_cfg;
+static np_input net_now[2];      /* both players' presses for the frame being run */
+static bool net_rerun;           /* replaying frames after taking over the host's state: no sound */
+static unsigned long net_test_seed; /* --net-test-input */
+static long net_test_drift;      /* --net-test-drift */
+static Uint64 net_waited;        /* time spent waiting for the friend's presses since the last frame */
 
 static int die_status = 1; /* exit code used by die() */
 
@@ -1150,6 +1167,7 @@ static size_t audio_batch(const int16_t *data, size_t frames) {
     }
   }
   n_audio_frames += frames;
+  if (net_rerun) return frames;
   if (audio_dev && !audio_stalled) SDL_QueueAudio(audio_dev, data, (Uint32)(frames * 4));
   return frames;
 }
@@ -1242,7 +1260,40 @@ static bool button(unsigned port, unsigned id) {
   return (port == 0 && key_button(id)) || pad_button(port, id);
 }
 
+/* ---------- online play ---------- */
+
+/* This Mac's player: the keyboard and the first controller, whichever
+ * player number this side has in the game. */
+static void net_capture(long frame, np_input *in) {
+  memset(in, 0, sizeof *in);
+  if (net_test_seed) { /* made-up presses that change every few frames, the same on every run */
+    uint64_t x = (net_test_seed * 0x9E3779B97F4A7C15ULL) ^ (uint64_t)(frame / 7) * 0xff51afd7ed558ccdULL;
+    x ^= x >> 29; x *= 0xbf58476d1ce4e5b9ULL; x ^= x >> 31;
+    in->buttons = (uint16_t)(x & 0x0fff & ~(1u << RETRO_DEVICE_ID_JOYPAD_START));
+    in->axis[0] = (int16_t)(x >> 16);
+    in->axis[1] = (int16_t)(x >> 32);
+    return;
+  }
+  for (unsigned i = 0; i < 16; i++) if (button(0, i)) in->buttons |= (uint16_t)(1u << i);
+  in->axis[0] = analog(0, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X);
+  in->axis[1] = analog(0, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_Y);
+  in->axis[2] = analog(0, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X);
+  in->axis[3] = analog(0, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y);
+}
+
+static int16_t net_input_state(unsigned port, unsigned device, unsigned index, unsigned id) {
+  if (port > 1) return 0;
+  const np_input *in = &net_now[port];
+  if (device == RETRO_DEVICE_JOYPAD) {
+    if (id == RETRO_DEVICE_ID_JOYPAD_MASK) return (int16_t)in->buttons;
+    return id < 16 ? (in->buttons >> id) & 1 : 0;
+  }
+  if (device == RETRO_DEVICE_ANALOG && index <= RETRO_DEVICE_INDEX_ANALOG_RIGHT && id <= RETRO_DEVICE_ID_ANALOG_Y) return in->axis[index * 2 + id];
+  return 0;
+}
+
 static int16_t input_state(unsigned port, unsigned device, unsigned index, unsigned id) {
+  if (net) return net_input_state(port, device, index, id);
   if (port >= MAX_PADS) return 0;
   if (device == RETRO_DEVICE_JOYPAD) {
     if (id == RETRO_DEVICE_ID_JOYPAD_MASK) {
@@ -1604,6 +1655,139 @@ static void leave_quietly(int sig) {
   _exit(exit_code);
 }
 
+/* The window's events: quitting, full screen, controllers, shortcuts. Run
+ * before every frame, and while online play waits for the friend. */
+static void handle_events(void) {
+  SDL_Event e;
+  while (SDL_PollEvent(&e)) {
+    if (e.type == SDL_QUIT) running = false;
+    else if (e.type == SDL_CONTROLLERDEVICEADDED) pad_added(e.cdevice.which);
+    else if (e.type == SDL_CONTROLLERDEVICEREMOVED) pad_removed(e.cdevice.which);
+    else if (e.type == SDL_JOYDEVICEADDED && !SDL_IsGameController(e.jdevice.which)) {
+      const char *name = SDL_JoystickNameForIndex(e.jdevice.which);
+      fprintf(stderr, "[player] ignoring a controller this player has no layout for: %s\n", name ? name : "(no name)");
+    }
+    else if (e.type == SDL_KEYUP && e.key.keysym.scancode == shortcut_key) shortcut_key = SDL_SCANCODE_UNKNOWN;
+    else if (e.type == SDL_KEYDOWN && !e.key.repeat) {
+      SDL_Keycode k = e.key.keysym.sym;
+#if defined(__APPLE__) || defined(DL_MAC_KEYS) /* (the second one: to try the Mac's rules on another system) */
+      bool cmd = (e.key.keysym.mod & KMOD_GUI) != 0; /* Ctrl is not a shortcut key on a Mac, and it sits next to the game keys */
+      /* Ctrl+Cmd+F is the Window menu's own "Toggle Full Screen" for as long as SDL offers it. */
+      bool menu_does_it = k == SDLK_f && (e.key.keysym.mod & KMOD_CTRL) && !sdl_fullscreen();
+#else
+      bool cmd = (e.key.keysym.mod & (KMOD_GUI | KMOD_CTRL)) != 0;
+      bool menu_does_it = false;
+#endif
+      if (cmd) shortcut_key = e.key.keysym.scancode;
+      if (k == SDLK_F11 || (cmd && k == SDLK_f)) { if (!menu_does_it) toggle_fullscreen(); }
+      else if (k == SDLK_ESCAPE) {
+        watch_fullscreen();
+        if (in_fullscreen()) toggle_fullscreen();
+        else if (!fullscreen_seen || SDL_GetTicks() - fullscreen_seen >= 1500) running = false; /* not while it is still leaving full screen: a second Esc there is one too many, not "quit" */
+      } else if (cmd && (k == SDLK_q || k == SDLK_w)) running = false;
+      else if (net && (k == SDLK_F5 || k == SDLK_F9 || (cmd && (k == SDLK_s || k == SDLK_l || k == SDLK_r))))
+        fprintf(stderr, "[player] saving, loading and resetting are off during online play\n");
+      else if (k == SDLK_F5 || (cmd && k == SDLK_s)) save_state();
+      else if (k == SDLK_F9 || (cmd && k == SDLK_l)) load_state();
+      else if (k == SDLK_F8 && gl_trace) tr_request = true;
+      else if (cmd && k == SDLK_r) core_reset();
+    }
+  }
+  if (term_requested) running = false;
+}
+
+/* While waiting for the friend: keep the window alive. false = stop. */
+static bool net_idle(void) {
+  handle_events();
+  if (front_requested) { front_requested = 0; bring_to_front(); }
+  return running;
+}
+
+/* Before frame done+1: this side's presses go out, the friend's come in.
+ * Returns the last frame that has been run (it moves when the guest takes
+ * over the host's state), or -1 to stop. */
+static long net_before_frame(long done) {
+  for (;;) {
+    long f = done + 1;
+    while (np_local_through() < f + np_delay()) {
+      np_input in;
+      long g = np_local_through() + 1;
+      net_capture(g, &in);
+      np_set_local(g, &in);
+    }
+    Uint64 t0 = SDL_GetPerformanceCounter();
+    enum np_wait r = np_wait_frame(f, net_idle);
+    net_waited += SDL_GetPerformanceCounter() - t0;
+    if (r == NP_READY) {
+      np_inputs(f, net_now);
+      return done;
+    }
+    if (r == NP_STOP) { running = false; return -1; }
+    if (r == NP_LOST) { exit_code = 5; return -1; }
+    /* The host found the two games apart and sends its state. Take it over,
+     * then replay the frames this side had already run past it. */
+    long from;
+    const void *state;
+    size_t size;
+    if (np_resync_receive(&from, &state, &size, net_idle)) { exit_code = 5; return -1; }
+    if (size != core.serialize_size() || !core_unserialize(state, size)) {
+      np_report("error", "\"code\":\"resync\",\"message\":\"Couldn't take over the game state from your friend's Mac.\"");
+      exit_code = 5;
+      return -1;
+    }
+    net_rerun = true;
+    for (long g = from + 1; g <= done; g++) {
+      np_inputs(g, net_now);
+      core_run();
+      np_frame_done(g, core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM), core.get_memory_size(RETRO_MEMORY_SYSTEM_RAM));
+    }
+    net_rerun = false;
+    fprintf(stderr, "[net] took over the host's state of frame %ld and replayed %ld frame(s)\n", from, done > from ? done - from : 0);
+    np_resync_done();
+    if (from > done) done = from;
+  }
+}
+
+/* After frame f: the memory fingerprint, and (host) sending the state when
+ * the guest's game has drifted. false = stop. */
+static bool net_after_frame(long f) {
+  unsigned char *ram = core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+  size_t size = core.get_memory_size(RETRO_MEMORY_SYSTEM_RAM);
+  if (net_test_drift && f == net_test_drift && ram && size) {
+    ram[size / 3] ^= 0x5a;
+    fprintf(stderr, "[net] test: spoiled the memory after frame %ld\n", f);
+  }
+  if (!np_frame_done(f, ram, size)) return true;
+  size_t n = core.serialize_size();
+  void *buf = n ? malloc(n) : NULL;
+  if (!buf || !core_serialize(buf, n)) {
+    free(buf);
+    fprintf(stderr, "[net] the game state could not be taken: the games stay apart\n");
+    return true;
+  }
+  int r = np_resync_send(f, buf, n, net_idle);
+  free(buf);
+  if (r) {
+    if (strcmp(np_error_code(), "cancelled")) exit_code = 5;
+    return false;
+  }
+  return true;
+}
+
+static void net_finish(long frame_no) {
+  char stats[400];
+  if (test_frames && exit_code == 0) np_linger(1500); /* the friend may still need this side's last presses */
+  np_bye();
+  np_stats(stats, sizeof stats);
+  fprintf(stderr, "[net] %s\n", stats);
+  size_t size = core.get_memory_size(RETRO_MEMORY_SYSTEM_RAM);
+  const void *ram = core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+  if (ram && size) {
+    printf("[net] ended after frame %ld, memory %016llx\n", frame_no, (unsigned long long)fnv1a(ram, size));
+    fflush(stdout);
+  }
+}
+
 int main(int argc, char **argv) {
   const char *core_path = NULL, *rom_path = NULL, *title = "Devious Licks", *icon = NULL;
   bool fullscreen = false, check_only = false;
@@ -1626,6 +1810,21 @@ int main(int argc, char **argv) {
     else if (!strcmp(a, "--gl-trace") && v) gl_trace = atol(argv[++i]);
     else if (!strcmp(a, "--gl-probe")) gl_probe = true;
     else if (!strcmp(a, "--expect-tone") && v) expect_tone = atof(argv[++i]);
+    else if (!strcmp(a, "--net-host")) { net = true; net_cfg.role = NP_HOST; }
+    else if (!strcmp(a, "--net-guest")) { net = true; net_cfg.role = NP_GUEST; }
+    else if (!strcmp(a, "--net-session") && v) {
+      const char *h = argv[++i];
+      for (int k = 0; k < 8 && h[2 * k] && h[2 * k + 1]; k++) {
+        char two[3] = { h[2 * k], h[2 * k + 1], 0 };
+        net_cfg.session[k] = (uint8_t)strtoul(two, NULL, 16);
+      }
+    }
+    else if (!strcmp(a, "--net-delay") && v) net_cfg.fixed_delay = atoi(argv[++i]);
+    else if (!strcmp(a, "--net-check-every") && v) net_cfg.check_every = atoi(argv[++i]);
+    else if (!strcmp(a, "--net-local-test")) net_cfg.local_test = 1;
+    else if (!strcmp(a, "--net-no-stun")) net_cfg.no_stun = 1;
+    else if (!strcmp(a, "--net-test-input") && v) net_test_seed = strtoul(argv[++i], NULL, 10);
+    else if (!strcmp(a, "--net-test-drift") && v) net_test_drift = atol(argv[++i]);
     else if (!strcmp(a, "--peek") && v) { /* <hex address>[:<number of words>] */
       char *end;
       unsigned long address = strtoul(argv[++i], &end, 16);
@@ -1646,6 +1845,13 @@ int main(int argc, char **argv) {
     } else {
       fprintf(stderr, "[player] ignoring argument %s\n", a);
     }
+  }
+  if (net) {
+    /* Online play needs both Macs to run the game exactly alike. Copying the
+     * picture back into the console's memory depends on the graphics chip
+     * and on timing, so it is off (few games need it). */
+    opt_override("mupen64plus-EnableCopyColorToRDRAM", "Off");
+    opt_override("mupen64plus-EnableCopyDepthToRDRAM", "Off");
   }
   if (check_only && core_path) {
     struct retro_system_info info = { 0 };
@@ -1743,7 +1949,35 @@ int main(int argc, char **argv) {
     if (hw.context_reset) core_context_reset();
     if (gl_trace) tr_window(NULL, 0, false);
   }
-  load_sram();
+  if (net) {
+    /* What both sides must agree on: the game file and every emulator setting. */
+    size_t len = 0;
+    void *file = rom_data ? NULL : read_file(rom_path, &len);
+    net_cfg.rom_hash = rom_data ? fnv1a(rom_data, game.size) : fnv1a(file, len);
+    free(file);
+    uint64_t h = 1469598103934665603ULL;
+    for (int i = 0; i < n_opts; i++) {
+      const char *v = opt_value(opts[i].key);
+      h = (h ^ fnv1a(opts[i].key, strlen(opts[i].key))) * 1099511628211ULL;
+      h = (h ^ fnv1a(v ? v : "", v ? strlen(v) : 0)) * 1099511628211ULL;
+    }
+    net_cfg.options_hash = h;
+    if (net_cfg.role == NP_HOST) load_sram(); /* the guest plays with the host's battery save, and never writes its own */
+    char busy[600];
+    snprintf(busy, sizeof busy, "%s - online: waiting for your friend...", title);
+    SDL_SetWindowTitle(window, busy);
+    fprintf(stderr, "[net] %s, game file %016llx, settings %016llx\n", net_cfg.role == NP_HOST ? "hosting" : "joining",
+            (unsigned long long)net_cfg.rom_hash, (unsigned long long)net_cfg.options_hash);
+    if (np_setup(&net_cfg) || np_connect(net_idle) ||
+        np_start(core.get_memory_data(RETRO_MEMORY_SAVE_RAM), core.get_memory_size(RETRO_MEMORY_SAVE_RAM), net_idle)) {
+      fprintf(stderr, "[net] online play did not start: %s\n", np_error());
+      if (!strcmp(np_error_code(), "cancelled")) { np_bye(); return 0; }
+      np_bye();
+      return 5;
+    }
+    snprintf(busy, sizeof busy, "%s - online, player %d (%.0f ms)", title, net_cfg.role == NP_HOST ? 1 : 2, np_rtt_ms());
+    SDL_SetWindowTitle(window, busy);
+  } else load_sram();
   fprintf(stderr, "[player] video %ux%u at %.2f fps, audio %.0f Hz, %s rendering\n", av.geometry.base_width, av.geometry.base_height,
           av.timing.fps, av.timing.sample_rate, use_hw ? "hardware" : "software");
 
@@ -1777,39 +2011,7 @@ int main(int argc, char **argv) {
   bool focus_logged = false;
 
   while (running) {
-    SDL_Event e;
-    while (SDL_PollEvent(&e)) {
-      if (e.type == SDL_QUIT) running = false;
-      else if (e.type == SDL_CONTROLLERDEVICEADDED) pad_added(e.cdevice.which);
-      else if (e.type == SDL_CONTROLLERDEVICEREMOVED) pad_removed(e.cdevice.which);
-      else if (e.type == SDL_JOYDEVICEADDED && !SDL_IsGameController(e.jdevice.which)) {
-        const char *name = SDL_JoystickNameForIndex(e.jdevice.which);
-        fprintf(stderr, "[player] ignoring a controller this player has no layout for: %s\n", name ? name : "(no name)");
-      }
-      else if (e.type == SDL_KEYUP && e.key.keysym.scancode == shortcut_key) shortcut_key = SDL_SCANCODE_UNKNOWN;
-      else if (e.type == SDL_KEYDOWN && !e.key.repeat) {
-        SDL_Keycode k = e.key.keysym.sym;
-#if defined(__APPLE__) || defined(DL_MAC_KEYS) /* (the second one: to try the Mac's rules on another system) */
-        bool cmd = (e.key.keysym.mod & KMOD_GUI) != 0; /* Ctrl is not a shortcut key on a Mac, and it sits next to the game keys */
-        /* Ctrl+Cmd+F is the Window menu's own "Toggle Full Screen" for as long as SDL offers it. */
-        bool menu_does_it = k == SDLK_f && (e.key.keysym.mod & KMOD_CTRL) && !sdl_fullscreen();
-#else
-        bool cmd = (e.key.keysym.mod & (KMOD_GUI | KMOD_CTRL)) != 0;
-        bool menu_does_it = false;
-#endif
-        if (cmd) shortcut_key = e.key.keysym.scancode;
-        if (k == SDLK_F11 || (cmd && k == SDLK_f)) { if (!menu_does_it) toggle_fullscreen(); }
-        else if (k == SDLK_ESCAPE) {
-          watch_fullscreen();
-          if (in_fullscreen()) toggle_fullscreen();
-          else if (!fullscreen_seen || SDL_GetTicks() - fullscreen_seen >= 1500) running = false; /* not while it is still leaving full screen: a second Esc there is one too many, not "quit" */
-        } else if (cmd && (k == SDLK_q || k == SDLK_w)) running = false;
-        else if (k == SDLK_F5 || (cmd && k == SDLK_s)) save_state();
-        else if (k == SDLK_F9 || (cmd && k == SDLK_l)) load_state();
-        else if (k == SDLK_F8 && gl_trace) tr_request = true;
-        else if (cmd && k == SDLK_r) core_reset();
-      }
-    }
+    handle_events();
     if (term_requested) running = false;
     if (!running) break;
     if (front_requested) { front_requested = 0; bring_to_front(); }
@@ -1833,6 +2035,11 @@ int main(int argc, char **argv) {
 
     frame_ready = false;
     frame_no++;
+    if (net) {
+      long done = net_before_frame(frame_no - 1);
+      if (done < 0) break;
+      frame_no = done + 1;
+    }
     bool recorded = gl_trace && (frame_no <= gl_trace || frame_no == test_frames || tr_request);
     if (tr_request) { tr_request = false; tr_failures = tr_unseen = tr_n_seen = 0; } /* start counting afresh */
     if (gl_trace) tr_window(recorded ? "frame" : NULL, frame_no, recorded);
@@ -1858,6 +2065,7 @@ int main(int argc, char **argv) {
       tr_window(NULL, 0, false);
     }
     if (want_w) { create_hw_fbo(want_w, want_h); want_w = want_h = 0; }
+    if (net && !net_after_frame(frame_no)) break;
     if (test_frames && frame_no == 1) peek_report("after frame 1");
 
     if (test_frames && frame_no >= test_frames) {
@@ -1889,6 +2097,10 @@ int main(int argc, char **argv) {
       }
     }
     next += step;
+    /* Time spent waiting for the friend is not made up by running faster
+     * afterwards: that would only run ahead of them again. This side settles
+     * a little behind instead, where the presses arrive in time. */
+    if (net) { next += net_waited; net_waited = 0; }
     Uint64 now = SDL_GetPerformanceCounter();
     if (now < next) {
       Uint32 ms = (Uint32)((next - now) * 1000 / freq);
@@ -1922,10 +2134,11 @@ int main(int argc, char **argv) {
       report_at = t + 60 * freq;
     }
 
-    if (SDL_GetTicks() - last_sram > 10000) { save_sram(); last_sram = SDL_GetTicks(); }
+    if (SDL_GetTicks() - last_sram > 10000) { if (!net || net_cfg.role == NP_HOST) save_sram(); last_sram = SDL_GetTicks(); }
   }
 
-  save_sram();
+  if (!net || net_cfg.role == NP_HOST) save_sram();
+  if (net) net_finish(frame_no);
   /* The game is saved. Shutting the core down lets it store its shader cache,
    * but if it, the sound device or the window faults or hangs on the way out
    * there is nothing left to lose. */

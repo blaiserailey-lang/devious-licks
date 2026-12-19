@@ -28,6 +28,16 @@ contextBridge.exposeInMainWorld('library', {
     return ipcRenderer.invoke('local:cover', id, file ? from || null : ''); // null: something was dropped that is not a file on this Mac
   },
   onProgress: (fn) => ipcRenderer.on('library:progress', (_e, p) => fn(p)),
+  // Online play (Friends): every call answers with its state (see online.js):
+  // { phase: idle|looking|starting|waiting|connecting|playing|ended|error, role, code, game, message, rtt, delay, refused }
+  online: {
+    get: () => ipcRenderer.invoke('online:get'),
+    host: (id) => ipcRenderer.invoke('online:host', id),
+    join: (code) => ipcRenderer.invoke('online:join', code),
+    cancel: () => ipcRenderer.invoke('online:cancel'),
+    copy: () => ipcRenderer.invoke('online:copy'),
+    onState: (fn) => ipcRenderer.on('online:state', (_e, s) => fn(s)),
+  },
   // "This window has drawn its page and is talking to the app." An update
   // has to get this far before it counts as working (see main.js).
   up: () => ipcRenderer.send('app:up'),

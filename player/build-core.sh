@@ -66,6 +66,11 @@ if grep -q 'enableVertexAttribArray(rectAttrib::barycoords, true);' "$DRAWER"; t
 # from warnings into errors. Keep them as warnings, exactly as the core expects.
 RELAX="-Wno-error=implicit-function-declaration -Wno-error=incompatible-function-pointer-types"
 RELAX="$RELAX -Wno-error=incompatible-pointer-types -Wno-error=int-conversion -Wno-error=implicit-int"
+# Online play needs the Apple Silicon and Intel halves of the core to do every
+# sum exactly alike. Left to itself the compiler may fuse a multiply and an add
+# into one step on Apple Silicon only (it rounds once instead of twice), so the
+# two halves could come out a hair apart. Not here.
+RELAX="$RELAX -ffp-contract=off"
 FAILED=""
 for target in $TARGETS; do
   LOG="$WORK/core-$target.log"
